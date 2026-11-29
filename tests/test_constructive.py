@@ -102,10 +102,13 @@ def test_palm_slab_gets_thickness_when_seen_edge_on():
     assert _palm_normal(pts, -z)[2] < 0
 
 
-def test_hand_drawing_stays_inside_the_canvas():
+def test_hand_drawing_stays_inside_the_canvas(monkeypatch):
     # 손가락이 카메라 쪽으로 누워 랜드마크 상자가 납작한 손: fit 확대가 커져서 손바닥 모서리가 화면을 넘기 쉬움
     from constructive_anatomy.renderer import PAPER, ConstructiveRenderer
+    from core import config
     from core.types import PerceptionResult, Target
+
+    monkeypatch.setattr(config, "PAPER_GRAIN", 0)  # 종이 질감이 있으면 테두리가 PAPER와 정확히 같지 않다
     pts = _flat_hand((30, 70))
     for base in (5, 9, 13, 17):
         pts[base:base + 4, 1] = 55

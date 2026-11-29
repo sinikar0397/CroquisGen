@@ -5,21 +5,31 @@ Owner: 박준현.
 Two engines, picked by config.GESTURE_CROQUIS_ENGINE.
 
 **"s4"** (default) runs this package's real abstraction stage,
-s4_gesture.build_croquis, in its 2D mode: candidate line-of-action chains scored
-and fitted as cubic Béziers, rhythm lines per limb, torso squash, and the
-line-weight model. About 56 ms, which the threaded loop absorbs by letting the
-render stage fall behind the camera - roughly 13 croquis a second. See realtime.py
-for how a PerceptionResult becomes the PoseFrame it wants, and what 2D mode gives
-up (novel views and the depth-ordered weight terms).
+s4_gesture.build_croquis: candidate line-of-action chains scored and fitted as
+cubic Béziers, rhythm lines per limb, torso squash, and the line-weight model.
+See realtime.py for how a PerceptionResult becomes the PoseFrame it wants.
+
+That frame is in 3D mode whenever MediaPipe's metric landmarks place onto the 2D
+ones, so S3's static load runs too and the weight model gets its full set of
+terms. A frame whose placement does not reproject degrades to 2D mode on its own.
+
+Two things here exist because this is video rather than a photo, and both are the
+reason the renderer is no longer stateless:
+
+* **The previous frame's line of action is handed back** as prefer_loa. Candidate
+  chains often score within a few percent of each other, and without the 15%
+  hysteresis in S4Params the winner flips frame to frame and the heaviest line in
+  the drawing jumps between the spine and an arm.
+* **MediaPipe's depth is smoothed** across frames. It is far noisier than its xy,
+  and the front/behind accents are a threshold on depth differences, so raw depth
+  makes strokes blink between accented and lost.
 
 **"placeholder"** draws the line of action and tapered limb strokes straight from
-the landmarks. Geometric, about 7 ms, and the only one that fits a 30 fps budget
-on its own. It is what `--placeholder` selects, what the hand target always
-draws, and where a frame S4 cannot handle falls back to.
+the landmarks. Geometric, about 7 ms, and the cheapest path by a wide margin. It
+is what `--placeholder` selects, what the hand target always draws, and where a
+frame S4 cannot handle falls back to.
 
-S4 is still missing S5, the stroke stylisation, and it runs without S3, so the
-effort and support terms in the weight model read as zero: the line weights come
-from role, taper and 2D compression only.
+S4 is still missing S5, the stroke stylisation.
 
 The planned further replacement is an unpaired skeleton -> croquis model trained
 CycleGAN-style, since no paired dataset exists. When it lands, it only has to keep
@@ -54,18 +64,26 @@ _LIMB_CHAINS = (
     (R_HIP, R_KNEE, R_ANKLE),
 )
 
+# Weight of the new frame in the pose_world smoothing. Same order as the
+# constructive renderer uses on the same array.
+_WORLD_ALPHA = 0.4
+
 
 class GestureCroquisRenderer:
     name = "Gesture Croquis"
-    # No frame-to-frame state, so the render stage may run several of these at
-    # once. The constructive renderer smooths across frames and cannot.
-    stateless = True
+    # Carries the previous frame's line of action and smoothed depth, so the
+    # render stage keeps this on one thread. It used to be stateless; the
+    # declaration cannot be per-engine because it is read per frame while
+    # --placeholder is fixed at start-up, and the stateful engine is the default.
+    stateless = False
 
     def __init__(self) -> None:
         # Why the last S4 failure is kept instead of raised: a renderer that
         # throws kills the render thread, and an unusual pose is not a bug worth
         # stopping the app for. Read it when a croquis looks wrong.
         self.last_s4_error: str | None = None
+        self._loa_name: str | None = None
+        self._world: np.ndarray | None = None
 
     def render(
         self, result: PerceptionResult, target: Target, size: tuple[int, int]
@@ -84,31 +102,60 @@ class GestureCroquisRenderer:
             self._draw_body(canvas, result, size)
         return canvas
 
+    def _smooth_world(self, result: PerceptionResult) -> np.ndarray | None:
+        """MediaPipe's metric landmarks, smoothed across frames.
+
+        Its depth is much noisier than its xy, and the front/behind accents are a
+        threshold on depth differences between strokes, so raw depth makes them
+        blink. One exponential pass is enough and costs nothing measurable.
+        """
+        world = result.pose_world
+        if world is None:
+            self._world = None
+            return None
+        if self._world is None or self._world.shape != world.shape:
+            self._world = np.asarray(world, dtype=np.float32).copy()
+        else:
+            self._world = (_WORLD_ALPHA * world
+                           + (1 - _WORLD_ALPHA) * self._world).astype(np.float32)
+        return self._world
+
     def _draw_s4(
         self, result: PerceptionResult, size: tuple[int, int]
     ) -> np.ndarray | None:
-        """build_croquis in 2D mode, rasterised onto paper. None = fall back.
+        """build_croquis rasterised onto paper. None = fall back.
 
         Imported here rather than at module scope so the placeholder engine
         never pays for loading S4 and its dependencies.
         """
         from . import s4_gesture
 
-        frame = realtime.pose_frame(result, size)
+        frame = realtime.pose_frame(result, size, pose_world=self._smooth_world(result))
         if frame is None:
-            return None  # nobody in the frame: the placeholder returns blank paper
+            # Nobody in the frame: the placeholder returns blank paper. Drop the
+            # remembered chain too, or the next person inherits it.
+            self._loa_name = None
+            return None
+        paper = blank_paper(size)
+        if config.S4_CONTOUR:
+            # Into the background rather than over the finished croquis: on top it
+            # would cut across every stroke it touches, and it is context sitting
+            # behind the drawing, not part of it.
+            draw_silhouette(paper, result.segmentation, thickness=2, alpha=0.25)
         try:
-            croquis = s4_gesture.build_croquis(frame, layers=config.S4_LAYERS)
+            croquis = s4_gesture.build_croquis(frame, layers=config.S4_LAYERS,
+                                               prefer_loa=self._loa_name)
             # fit=False keeps the strokes in the canvas's own pixels, which is
             # what realtime.pose_frame set img_hw to. supersample=1 because the
             # 2x pass costs more than the anti-aliasing is worth here.
             canvas = s4_gesture.render_preview(
-                croquis, size=(size[1], size[0]), bg=blank_paper(size), fit=False,
-                supersample=1, color=config.INK_COLOR,
+                croquis, size=(size[1], size[0]), bg=paper, fit=False,
+                supersample=1, color=config.INK_COLOR, loa_color=config.LOA_COLOR,
             )
         except Exception as exc:  # noqa: BLE001 - see last_s4_error above
             self.last_s4_error = f"{type(exc).__name__}: {exc}"
             return None
+        self._loa_name = croquis.loa["name"]
         self.last_s4_error = None
         return canvas
 

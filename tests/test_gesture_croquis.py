@@ -32,10 +32,62 @@ def s4_engine(monkeypatch):
     monkeypatch.setattr(config, "GESTURE_CROQUIS_ENGINE", "s4")
 
 
+@pytest.fixture(autouse=True)
+def flat_paper(monkeypatch):
+    """Paper grain differs every call by design, so two renders of the same pose
+    are never pixel-equal. These tests are about what gets drawn, not the page;
+    render.base has the grain's own tests."""
+    monkeypatch.setattr(config, "PAPER_GRAIN", 0)
+
+
 def body(visibility=None) -> PerceptionResult:
     return PerceptionResult(
         width=SIZE[0], height=SIZE[1], timestamp_ms=0, pose=make_pose(),
         pose_visibility=np.ones(33, dtype=np.float32) if visibility is None else visibility)
+
+
+def _world_from(pose: np.ndarray, distance_m: float = 2.7) -> np.ndarray:
+    """Hip-centred metres that project exactly onto the 2D landmarks of `pose`.
+
+    One flat figure at a single depth - enough to exercise the adapter, and it
+    makes the expected reprojection error zero. MediaPipe's own output is not flat.
+    """
+    from gesture_croquis.s4_gesture import default_K
+
+    K = default_K((SIZE[1], SIZE[0]))
+    px = pose[:, :2] * np.array(SIZE, dtype=np.float32)
+    xy = (px - K[:2, 2]) / np.array([K[0, 0], K[1, 1]]) * distance_m
+    world = np.c_[xy, np.zeros(len(pose))].astype(np.float32)
+    return (world - world[[23, 24]].mean(0)).astype(np.float32)  # MediaPipe centres on the hips
+
+
+def _with_world(world: np.ndarray) -> PerceptionResult:
+    result = body()
+    result.pose_world = world
+    return result
+
+
+def _mask() -> np.ndarray:
+    """Person probability covering the fixture's body, big enough to pass the
+    1%-of-frame area filter in silhouette_contours."""
+    mask = np.zeros((SIZE[1], SIZE[0]), dtype=np.float32)
+    x0, x1 = int(0.34 * SIZE[0]), int(0.66 * SIZE[0])
+    y0, y1 = int(0.14 * SIZE[1]), int(0.97 * SIZE[1])
+    mask[y0:y1, x0:x1] = 1.0
+    return mask
+
+
+def _ink(image: np.ndarray) -> int:
+    """Pixels that differ from blank paper, i.e. how much was drawn."""
+    off_paper = np.abs(image.astype(int) - np.array(config.PAPER_COLOR)).sum(2)
+    return int((off_paper > 12).sum())
+
+
+def _render(result: PerceptionResult) -> np.ndarray:
+    """One render with the hysteresis state reset, so two calls are comparable."""
+    renderer = get_renderer(Style.GESTURE_CROQUIS)
+    renderer._loa_name = None
+    return renderer.render(result, Target.FULL_BODY, SIZE)
 
 
 # --- the adapter ----------------------------------------------------------
@@ -154,7 +206,152 @@ def test_the_placeholder_still_renders_when_selected(monkeypatch):
     assert image.std() > 1.0
 
 
-def test_the_gesture_renderer_declares_itself_stateless():
-    """What lets the render stage run several workers over different frames."""
-    assert get_renderer(Style.GESTURE_CROQUIS).stateless is True
+def test_neither_renderer_declares_itself_stateless():
+    """Both carry frame-to-frame state, so the render stage stays on one thread.
+
+    The gesture renderer remembers the previous line of action and smooths depth;
+    the constructive one smooths landmarks and holds a body-type choice.
+    """
+    assert get_renderer(Style.GESTURE_CROQUIS).stateless is False
     assert get_renderer(Style.CONSTRUCTIVE).stateless is False
+
+
+# --- 3D mode from MediaPipe's metres --------------------------------------
+
+def test_the_translation_fit_recovers_a_known_placement():
+    """_place_in_camera's only job: put hip-centred metres at the right depth."""
+    from gesture_croquis.s4_gesture import default_K
+
+    hw = (SIZE[1], SIZE[0])
+    K = default_K(hw)
+    world = np.random.default_rng(0).normal(0, 0.35, (28, 3)).astype(np.float64)
+    truth = np.array([0.12, -0.05, 3.4])  # the translation to recover
+    placed = world + truth
+    uv = placed[:, :2] / placed[:, 2:3] * np.array([K[0, 0], K[1, 1]]) + K[:2, 2]
+
+    fitted, err = realtime._place_in_camera(world, uv, np.ones(len(world)), K)
+    assert err < 0.01, f"reprojection should be exact, got {err} px"
+    assert np.allclose(fitted, placed, atol=1e-3)
+
+
+def test_metric_landmarks_put_the_frame_in_3d_mode():
+    frame = realtime.pose_frame(_with_world(_world_from(make_pose())), SIZE)
+    assert frame.joints3d is not None, "pose_world should have placed the skeleton"
+    assert frame.joints3d[frame.valid3d, 2].min() > 0.2, "the body is in front of the camera"
+    assert frame.s2_info["reproj_px_median"] < 1.0
+    assert frame.joint_effort, "S3 should have run on the placed skeleton"
+    assert "s3_error" not in frame.s2_info, frame.s2_info.get("s3_error")
+
+
+def test_a_frame_without_metric_landmarks_stays_in_2d():
+    """MediaPipe always supplies pose_world, but render_still and the tests need not."""
+    assert realtime.pose_frame(body(), SIZE).joints3d is None
+
+
+def test_3d_mode_can_be_switched_off(monkeypatch):
+    monkeypatch.setattr(config, "S4_USE_3D", False)
+    assert realtime.pose_frame(_with_world(_world_from(make_pose())), SIZE).joints3d is None
+
+
+def test_an_unplaceable_skeleton_degrades_to_2d():
+    """Metres that cannot reproject onto the 2D landmarks must not set a depth order."""
+    world = _world_from(make_pose())
+    world[:, :2] = world[::-1, :2]  # same depths, shuffled image positions
+    assert realtime.pose_frame(_with_world(world), SIZE).joints3d is None
+
+
+def test_the_line_of_action_is_carried_to_the_next_frame(s4_engine, monkeypatch):
+    """Without prefer_loa, near-equal candidate chains swap the heaviest line."""
+    from gesture_croquis import s4_gesture
+
+    renderer = get_renderer(Style.GESTURE_CROQUIS)
+    renderer._loa_name = None
+    renderer.render(body(), Target.FULL_BODY, SIZE)
+    assert renderer._loa_name, "the chain that won should be remembered"
+
+    seen = {}
+    real = s4_gesture.build_croquis
+
+    def spy(frame, **kwargs):
+        seen["prefer_loa"] = kwargs.get("prefer_loa")
+        return real(frame, **kwargs)
+
+    monkeypatch.setattr(s4_gesture, "build_croquis", spy)
+    renderer.render(body(), Target.FULL_BODY, SIZE)
+    assert seen["prefer_loa"] == renderer._loa_name
+
+
+def test_an_empty_frame_forgets_the_remembered_chain(s4_engine):
+    """Otherwise the next person inherits the last one's line of action."""
+    renderer = get_renderer(Style.GESTURE_CROQUIS)
+    renderer.render(body(), Target.FULL_BODY, SIZE)
+    renderer.render(PerceptionResult(width=SIZE[0], height=SIZE[1], timestamp_ms=0),
+                    Target.FULL_BODY, SIZE)
+    assert renderer._loa_name is None
+
+
+# --- the body contour under the strokes -----------------------------------
+
+def test_the_contour_is_off_by_default(s4_engine):
+    """A mask must change nothing unless --contour asked for it."""
+    assert config.S4_CONTOUR is False
+    masked = body()
+    masked.segmentation = _mask()
+    assert np.array_equal(_render(masked), _render(body()))
+
+
+def test_contour_draws_it_under_the_s4_strokes(s4_engine, monkeypatch):
+    """Before this the mask was computed every frame and the S4 path binned it."""
+    monkeypatch.setattr(config, "S4_CONTOUR", True)
+    masked = body()
+    masked.segmentation = _mask()
+    assert _ink(_render(masked)) > _ink(_render(body())), "the mask added no contour"
+    assert get_renderer(Style.GESTURE_CROQUIS).last_s4_error is None
+
+
+def test_the_placeholder_keeps_its_own_contour(monkeypatch):
+    """Which is why a contour with the flag off means S4 fell back on that frame."""
+    monkeypatch.setattr(config, "GESTURE_CROQUIS_ENGINE", "placeholder")
+    monkeypatch.setattr(config, "S4_CONTOUR", False)
+    masked = body()
+    masked.segmentation = _mask()
+    assert _ink(_render(masked)) > _ink(_render(body()))
+
+
+def test_the_line_of_action_takes_its_colour_from_config(s4_engine, monkeypatch):
+    """S4 hardcodes a red LOA; it was the one colour in the croquis not from config."""
+    from gesture_croquis import s4_gesture
+
+    monkeypatch.setattr(config, "LOA_COLOR", (0, 255, 0))
+    image = _render(body()).astype(int)
+    near = lambda bgr: bool((np.abs(image - np.array(bgr)).sum(2) < 40).any())
+    assert near((0, 255, 0)), "the line of action ignored config.LOA_COLOR"
+    assert not near(s4_gesture.LOA_COLOR), "S4's own red leaked through"
+
+
+def test_the_paper_is_the_configured_colour(s4_engine):
+    """The croquis background must be config.PAPER_COLOR, not S4's preview default."""
+    image = _render(body())
+    assert tuple(int(v) for v in image[2, 2]) == tuple(config.PAPER_COLOR)
+
+
+def test_the_hand_target_gets_no_contour(s4_engine):
+    """The mask is the body's, at body scale; the hand target zooms the hand."""
+    hand = np.linspace(0.4, 0.6, 21 * 3).reshape(21, 3).astype(np.float32)
+    plain = PerceptionResult(width=SIZE[0], height=SIZE[1], timestamp_ms=0, hand=hand)
+    masked = PerceptionResult(width=SIZE[0], height=SIZE[1], timestamp_ms=0, hand=hand,
+                              segmentation=_mask())
+    renderer = get_renderer(Style.GESTURE_CROQUIS)
+    assert np.array_equal(renderer.render(plain, Target.HAND, SIZE),
+                          renderer.render(masked, Target.HAND, SIZE))
+
+
+def test_depth_smoothing_lags_a_jump(s4_engine):
+    """Raw pose_world depth jitters enough to flicker the front/behind accents."""
+    renderer = get_renderer(Style.GESTURE_CROQUIS)
+    renderer._world = None
+    first = _world_from(make_pose())
+    assert np.allclose(renderer._smooth_world(_with_world(first)), first), "no history yet"
+    jumped = first + 1.0
+    smoothed = renderer._smooth_world(_with_world(jumped))
+    assert np.all(smoothed < jumped) and np.all(smoothed > first)

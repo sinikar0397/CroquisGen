@@ -58,8 +58,33 @@ MENU_HOLD_MS = 1000
 MENU_SELECT_RADIUS = 0.12
 
 # --- rendering ------------------------------------------------------------
-PAPER_COLOR = (238, 240, 244)  # BGR, warm off-white
+# All three are BGR, not RGB - that is OpenCV's order and what every drawing call
+# here expects. Writing a warm colour in RGB order gets you a cool one on screen,
+# so the RGB value is spelled out next to each.
+PAPER_COLOR = (225, 235, 240)  # = RGB(240, 235, 225), warm sketchbook cream
+# Grain under the drawing, as a standard deviation in 8-bit levels. 0 = flat
+# colour. Around 6 reads as paper fibre; past ~12 it looks like sensor noise
+# instead of a page. Costs nothing per frame - in fact the croquis got ~4 ms
+# faster, because slicing a prepared sheet beats broadcasting a colour across
+# 2.7 MB. See render.base.blank_paper for how the sheet is made and reused.
+PAPER_GRAIN = 6
+# Croquis frames a sheet is held before the grain is re-laid.
+#
+# There is no "slightly wobbling" grain to be had: fibre is high-frequency, so
+# shifting it one pixel changes every pixel as much as a completely new sheet
+# would. Re-laying every frame therefore boils like sensor noise rather than
+# looking like paper. What works is holding a sheet still and re-laying it now
+# and then. 20 is about half a second at the croquis rate - the page reads as
+# fixed while you hold a pose, and freshens as you move. 1 = re-lay every frame
+# (boils), a large number = one fixed sheet for the whole run, which is the
+# pre-rendered-background look without the file.
+PAPER_GRAIN_HOLD = 20
 INK_COLOR = (48, 44, 40)
+# The line of action, deliberately not the ink colour: it is the one abstract
+# stroke in the drawing and is meant to read apart from the anatomy. S4 had this
+# hardcoded (s4_gesture.LOA_COLOR), which was the only colour in the croquis that
+# did not come from this file. Set it to INK_COLOR for a single-colour drawing.
+LOA_COLOR = (40, 40, 220)
 TOAST_FRAMES = 60
 
 # How many threads the render stage runs. Only read by the threaded loop, and
@@ -77,18 +102,39 @@ TOAST_FRAMES = 60
 RENDER_WORKERS = 1
 
 # Which gesture-croquis implementation renders.
-#   "s4"          ~56 ms  the real S1-S4 abstraction, in its 2D mode
-#   "placeholder"  ~7 ms  geometric lines straight from the landmarks
+#   "s4"          ~21 ms  the real S4 abstraction, 3D mode (see S4_USE_3D)
+#   "placeholder"  ~4 ms  geometric lines straight from the landmarks
 # S4 is the default: it is the drawing the project is actually for, and the
-# placeholder was only ever a stand-in. It costs most of twice the whole frame
-# budget, so the croquis updates about 13 times a second in the threaded loop
-# while the camera runs at 49 and the gesture UI stays at the display rate.
-# Holding a pose works; a moving pose visibly trails. Getting it to 30 means
-# cutting S4's own cost - the line-of-action search is 39 ms of the 56, fitting a
-# cubic Bezier per candidate chain. `--placeholder` goes back to the cheap one,
-# which is also what the hand target always draws. See
-# gesture_croquis/realtime.py for what 2D mode gives up.
+# placeholder was only ever a stand-in, which the hand target still uses.
+#
+# Both numbers are a whole renderer.render() at 1280x720, re-measured after the
+# vectorised Bezier fit landed in s4_gesture. **The 56 ms this comment used to
+# claim is obsolete by a factor of three** - the line-of-action search was 39 ms
+# of it and is now a few. S4 no longer has to be the slowest stage: perception
+# (~22 ms with the hand cadence) is in the same range, so the threaded loop is
+# no longer dominated by the drawing. Re-measure with tools/smoke_threading.py
+# rather than trusting any of these.
 GESTURE_CROQUIS_ENGINE = "s4"
+# S4 in 3D mode: MediaPipe's metric pose_world placed at its true depth by
+# gesture_croquis.realtime (a 3-parameter translation fit, not S2), then S3's
+# static load on top. Buys the terms that read as zero in 2D mode - effort,
+# support, the muscle-side bow on the rhythm lines - plus the depth-ordered line
+# weights (near, and the front/behind accent where two strokes cross).
+#
+# Costs 7.8 ms a frame at 1280x720: 13.2 ms in 2D mode against 21.0 ms in 3D, of
+# which 2.3 ms is the placement and S3 together and the rest is S4 itself having
+# more terms to evaluate. False keeps the 2D keypoint path. A frame whose
+# placement does not reproject onto the 2D landmarks falls back to 2D on its own.
+S4_USE_3D = True
+# Draw the segmentation-mask contour under the S4 strokes. Off by default;
+# `--contour` turns it on. The placeholder path draws its own unconditionally
+# either way, which is why a contour on screen with this off means S4 failed on
+# that frame and degraded - it is a useful tell, not a distance effect.
+# Costs 1.2 ms a frame at 1280x720 (20.8 -> 22.0 ms for the whole renderer),
+# nearly all of it the full-canvas addWeighted that keeps the line faint.
+# Not drawn for the hand target: the mask is the body's, at body scale, while the
+# hand target zooms the hand to fill the canvas.
+S4_CONTOUR = False
 # S4 layers: A line of action, B rhythm/torso, C construction volumes. "C" is a
 # mannequin hint and costs little, but it fights the loose look of a croquis.
 S4_LAYERS = "AB"
