@@ -114,9 +114,20 @@ def blank_paper(size: tuple[int, int]) -> np.ndarray:
     if _held <= 0:
         _held = max(int(config.PAPER_GRAIN_HOLD), 1)
         limit = _GRAIN_SHIFT - 1
-        for axis in (0, 1):
-            step = random.randint(-_GRAIN_DRIFT, _GRAIN_DRIFT)
-            _window[axis] = min(max(_window[axis] + step, 0), limit)
+        # Never a no-op: a step of zero, or one clamped flat against an edge,
+        # would re-lay the sheet to exactly where it already was. Hence a
+        # non-zero step on one axis, and reflecting off the edges rather than
+        # clamping to them.
+        steps = [random.randint(-_GRAIN_DRIFT, _GRAIN_DRIFT) for _ in (0, 1)]
+        if not any(steps):
+            steps[0] = _GRAIN_DRIFT
+        for axis, step in enumerate(steps):
+            moved = _window[axis] + step
+            if moved < 0:
+                moved = -moved
+            elif moved > limit:
+                moved = 2 * limit - moved
+            _window[axis] = moved
     _held -= 1
     y, x = _window
     return sheet[y:y + height, x:x + width].copy()

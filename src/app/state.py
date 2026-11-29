@@ -24,22 +24,23 @@ class StateMachine:
                 path = self._save(croquis)
                 if path is not None:
                     written.append(path)
-            elif event.kind is Event.TOGGLE_TARGET:
-                self.state.target = (
-                    Target.HAND if self.state.target is Target.FULL_BODY else Target.FULL_BODY
-                )
             elif event.kind is Event.MENU_OPENED:
                 self.state.menu_open = True
                 self.state.menu_anchor = event.position
             elif event.kind is Event.MENU_CANCELLED:
                 self.state.menu_open = False
                 self.state.menu_anchor = None
-                self.state.menu_highlight = None
-            elif event.kind is Event.STYLE_SELECTED and event.style is not None:
-                self.state.style = event.style
+            elif event.kind is Event.STYLE_SELECTED:
+                # One wedge sets the whole view. Four of them are style and
+                # target combinations - which is what retired the finger snap -
+                # and the fifth is the plain camera, which has neither.
+                self.state.show_camera = event.camera
+                if event.style is not None:
+                    self.state.style = event.style
+                if event.target is not None:
+                    self.state.target = event.target
                 self.state.menu_open = False
                 self.state.menu_anchor = None
-                self.state.menu_highlight = None
         return written
 
     def capture(self, croquis: np.ndarray | None) -> Path | None:

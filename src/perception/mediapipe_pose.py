@@ -8,10 +8,16 @@ Two things here are not obvious and matter a lot:
    previous frame's result to track instead of re-running the detector, which is
    worth roughly 1.6-2x: pose 40 -> 25 ms, hand 40 -> 19 ms.
 2. VIDEO mode requires strictly increasing timestamps. Passing a stale or equal
-   timestamp makes MediaPipe raise, so the timestamp comes from a monotonic
-   counter rather than wall-clock time.
+   timestamp makes MediaPipe raise, so the timestamp handed to MediaPipe comes
+   from a counter rather than wall-clock time. That counter is MediaPipe's
+   alone: PerceptionResult.timestamp_ms is real elapsed time, because the
+   gesture layer measures holds and countdowns in it. The counter advances a
+   fixed 33 ms a frame, so at the ~40 fps the loop actually runs it gains about
+   a third on the clock, and a "one second" hold would end in 0.74 s.
 """
 from __future__ import annotations
+
+import time
 
 import mediapipe as mp
 import numpy as np
@@ -65,6 +71,7 @@ class MediaPipePerception:
         self._hand_every_n = max(1, hand_every_n)
         self._frame_index = 0
         self._timestamp_ms = 0
+        self._started = time.monotonic()
         # Hand results are reused on frames where the recogniser does not run,
         # otherwise the radial menu would flicker at a third of the frame rate.
         self._last_hand: np.ndarray | None = None
@@ -83,7 +90,12 @@ class MediaPipePerception:
         self._timestamp_ms += 33
         ts = self._timestamp_ms
 
-        result = PerceptionResult(width=width, height=height, timestamp_ms=ts)
+        # Real elapsed time for everything downstream: the gesture layer times
+        # holds and countdowns against this, and ts above runs fast.
+        result = PerceptionResult(
+            width=width, height=height,
+            timestamp_ms=int((time.monotonic() - self._started) * 1000),
+        )
 
         pose_result = self._pose.detect_for_video(mp_image, ts)
         if pose_result.pose_landmarks:
@@ -95,7 +107,8 @@ class MediaPipePerception:
             if pose_result.segmentation_masks:
                 result.segmentation = pose_result.segmentation_masks[0].numpy_view()
 
-        if self._frame_index % self._hand_every_n == 0:
+        result.hand_is_new = self._frame_index % self._hand_every_n == 0
+        if result.hand_is_new:
             gesture_result = self._gesture.recognize_for_video(mp_image, ts)
             if gesture_result.hand_landmarks:
                 self._last_hand = _landmarks_to_array(gesture_result.hand_landmarks[0])
@@ -118,10 +131,6 @@ class MediaPipePerception:
 
         self._frame_index += 1
         return result
-
-    def hand_ran_this_frame(self) -> bool:
-        """True when the last process() call actually refreshed the hand result."""
-        return (self._frame_index - 1) % self._hand_every_n == 0
 
     def close(self) -> None:
         self._pose.close()

@@ -49,16 +49,20 @@ import numpy as np
 
 from core import config
 from core.landmarks import INDEX_TIP
-from core.types import PerceptionResult, Style
+from core.types import PerceptionResult, Screen, Style
 from perception import get_backend
 from render.base import blank_paper
 from render.registry import get_renderer
 
 from .camera import Camera
-from .gestures import GestureInterpreter
+from .gallery import Gallery
+from .gestures import Event, GestureInterpreter
+from .home import DRAW, GALLERY as GO_GALLERY, TUTORIAL, Home
 from .pipeline import Pipeline, Slot
 from .state import StateMachine
-from .ui.overlay import draw_camera_inset, draw_status_bar, draw_toast
+from .tutorial import Tutorial
+from .ui.overlay import draw_camera_inset, draw_countdown, draw_status_bar, draw_toast
+from .ui import pointer
 from .ui.radial_menu import draw_hold_progress, draw_menu
 
 WINDOW = "CroquisGen"
@@ -101,15 +105,73 @@ class FrameClock:
         return self.fps
 
 
+class Screens:
+    """Home and the gallery, plus the one rule that ties them together.
+
+    Home is the hub: leaving anything goes back to it, and leaving home leaves
+    the app. That is the whole of the navigation, and it means the fist gesture
+    and esc say the same thing everywhere instead of one of them being special.
+    """
+
+    def __init__(self, home: Home, gallery: Gallery) -> None:
+        self.home, self.gallery = home, gallery
+
+    def hand(self, result, size) -> tuple[float, float] | None:
+        """Where the pointer is, from the same fingertip the radial menu uses.
+
+        Stretched through pointer.to_screen on the way: these screens put
+        buttons at absolute positions, and the bottom of the picture is not
+        somewhere a hand can point without leaving the frame. The radial menu
+        needs none of that - it is drawn around the fingertip, so everything it
+        offers is already within reach.
+        """
+        points = result.hand_px() if result is not None else None
+        if points is None:
+            return None
+        tip = (float(points[INDEX_TIP][0]), float(points[INDEX_TIP][1]))
+        return pointer.to_screen(tip, (result.width, result.height), size)
+
+    def update(self, machine, tutorial, result, size) -> None:
+        """Run whichever screen is up. Only home and the gallery are driven
+        here; drawing is the main loop's own business."""
+        screen = machine.state.screen
+        if screen is Screen.HOME:
+            chosen = self.home.update(self.hand(result, size), size, result.timestamp_ms)
+            if chosen == TUTORIAL:
+                machine.state.screen = Screen.DRAWING
+                tutorial.open()
+            elif chosen == DRAW:
+                machine.state.screen = Screen.DRAWING
+            elif chosen == GO_GALLERY:
+                machine.state.screen = Screen.GALLERY
+                self.gallery.refresh()
+        elif screen is Screen.GALLERY:
+            if self.gallery.update(self.hand(result, size), size, result.timestamp_ms):
+                machine.state.screen = Screen.HOME
+                self.home.reset()
+
+    def leave(self, machine, tutorial) -> bool:
+        """Back one level. True means there is nowhere further back: quit."""
+        if tutorial.active:
+            tutorial.close()
+            return False
+        screen = machine.state.screen
+        if screen is Screen.GALLERY and not self.gallery.leave():
+            return False            # only closed the open photo
+        if screen is Screen.HOME:
+            return True
+        machine.state.screen = Screen.HOME
+        self.home.reset()
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Real-time croquis reference generator")
     parser.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
     parser.add_argument("--lite", action="store_true",
                         help="use the lite pose model (~15 ms vs ~25 ms per frame)")
-    parser.add_argument("--no-snap", action="store_true",
-                        help="disable snap detection; use the 'm' key to switch target")
-    parser.add_argument("--show-camera", action="store_true",
-                        help="draw the live camera feed instead of the croquis")
+    parser.add_argument("--tutorial", action="store_true",
+                        help="start in the guided tutorial; 'h' opens it any time")
     parser.add_argument("--contour", action="store_true",
                         help="draw the body contour under the gesture croquis (+1.2 ms); "
                              "off by default, when a contour means S4 fell back on that frame")
@@ -139,19 +201,24 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     machine = StateMachine()
-    interpreter = GestureInterpreter(enable_snap=not args.no_snap)
+    interpreter = GestureInterpreter()
+    tutorial = Tutorial(active=args.tutorial)
+    screens = Screens(Home(), Gallery())
+    if args.tutorial:
+        machine.state.screen = Screen.DRAWING
     clock = FrameClock()
 
     with Camera(index=args.camera) as camera, get_backend(pose_model=pose_model) as perception:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         run = _run_single_threaded if args.no_threads else _run_threaded
-        run(camera, perception, machine, interpreter, clock, args)
+        run(camera, perception, machine, interpreter, tutorial, screens, clock, args)
 
     cv2.destroyAllWindows()
     return 0
 
 
-def _run_single_threaded(camera, perception, machine, interpreter, clock, args) -> None:
+def _run_single_threaded(camera, perception, machine, interpreter, tutorial, screens,
+                         clock, args) -> None:
     """One stage after another, as the app ran before the threaded loop."""
     size = camera.size
 
@@ -161,29 +228,31 @@ def _run_single_threaded(camera, perception, machine, interpreter, clock, args) 
             break
 
         result = perception.process(frame)
+        interpreter.quit_hold_ms = (config.TUTORIAL_QUIT_HOLD_MS if tutorial.active
+                                    else config.QUIT_HOLD_MS)
         events = interpreter.update(result)
+        if tutorial.active:
+            events = tutorial.handle(events, result, interpreter)
 
         renderer = get_renderer(machine.state.style)
         croquis = renderer.render(result, machine.state.target, size)
 
-        # Capture saves the croquis, not the camera frame - the drawing is the
-        # artefact the user wants.
-        machine.apply(events, croquis)
+        if _apply(events, machine, tutorial, screens, result, size, croquis):
+            break
         machine.tick()
         clock.tick()
 
         # The croquis is this iteration's own canvas, so the overlay can go
         # straight onto it; the threaded loop has to copy instead.
-        display = _compose(croquis, frame, result, machine, interpreter, clock.fps, args,
-                           size, shared=False)
+        display = _compose(croquis, frame, result, machine, interpreter, tutorial,
+                           screens, clock.fps, args, size, shared=False)
         cv2.imshow(WINDOW, display)
-        key = cv2.waitKey(1) & 0xFF
-        if key in (ord("q"), 27):
+        if _quit_key(cv2.waitKey(1) & 0xFF, machine, tutorial, screens, croquis):
             break
-        _handle_key(key, machine, croquis)
 
 
-def _run_threaded(camera, perception, machine, interpreter, clock, args) -> None:
+def _run_threaded(camera, perception, machine, interpreter, tutorial, screens, clock,
+                  args) -> None:
     """Three worker threads feeding newest-value slots, UI on the main thread."""
     size = camera.size
     frames: Slot[np.ndarray] = Slot()
@@ -269,16 +338,20 @@ def _run_threaded(camera, perception, machine, interpreter, clock, args) -> None
             result, result_seq = results.latest()
             if result is not None and result_seq != handled_result:
                 handled_result = result_seq
-                machine.apply(interpreter.update(result), croquis)
+                interpreter.quit_hold_ms = (config.TUTORIAL_QUIT_HOLD_MS
+                                            if tutorial.active else config.QUIT_HOLD_MS)
+                events = interpreter.update(result)
+                if tutorial.active:
+                    events = tutorial.handle(events, result, interpreter)
+                if _apply(events, machine, tutorial, screens, result, size, croquis):
+                    break
 
             frame, _ = frames.latest()
-            display = _compose(croquis, frame, result, machine, interpreter, clock.fps, args,
-                               size, shared=True)
+            display = _compose(croquis, frame, result, machine, interpreter, tutorial,
+                               screens, clock.fps, args, size, shared=True)
             cv2.imshow(WINDOW, display)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
+            if _quit_key(cv2.waitKey(1) & 0xFF, machine, tutorial, screens, croquis):
                 break
-            _handle_key(key, machine, croquis)
     finally:
         pipe.stop()
         pipe.join()
@@ -287,9 +360,47 @@ def _run_threaded(camera, perception, machine, interpreter, clock, args) -> None
     pipe.raise_if_failed()
 
 
-def _compose(croquis, frame, result, machine, interpreter, fps, args, size, *, shared: bool):
-    """Build the image to show: croquis or camera, plus every overlay."""
-    if args.show_camera:
+def _apply(events, machine, tutorial, screens, result, size, croquis) -> bool:
+    """Fold one frame's events in. True means leave the loop.
+
+    QUIT is handled here rather than in the state machine because what it means
+    depends on where you are: it is "go back", and only going back from home is
+    quitting. Everything else only applies while drawing - a menu selection on
+    the home screen would be changing a style nobody can see.
+    """
+    if any(event.kind is Event.QUIT for event in events):
+        return screens.leave(machine, tutorial)
+    if machine.state.screen is Screen.DRAWING:
+        # Capture saves the croquis, not the camera frame - the drawing is the
+        # artefact the user wants.
+        machine.apply(events, croquis)
+    else:
+        screens.update(machine, tutorial, result, size)
+    return False
+
+
+def _compose(croquis, frame, result, machine, interpreter, tutorial, screens, fps, args,
+             size, *, shared: bool):
+    """Build the image to show: whichever screen is up, plus every overlay."""
+    now = result.timestamp_ms if result is not None else 0
+    if machine.state.screen is Screen.HOME:
+        return screens.home.draw(size, screens.hand(result, size), now)
+    if machine.state.screen is Screen.GALLERY:
+        return screens.gallery.draw(size, screens.hand(result, size), now)
+
+    # The tutorial shows the camera, not the croquis: its whole device is dimming
+    # everything outside an example pose so the user can line themselves up.
+    if tutorial.active and frame is not None:
+        display = tutorial.draw(frame, result)
+        if result is not None:
+            _draw_hand_affordances(display, result, interpreter, machine)
+        return display
+
+    # The plain camera is a menu choice (the fifth wedge) and the start-up view,
+    # so it comes from state rather than a flag. The croquis is still being
+    # rendered underneath, which is what keeps capture working and makes
+    # switching back instant.
+    if machine.state.show_camera:
         display = frame.copy() if frame is not None else blank_paper(size)
     elif croquis is None:
         display = blank_paper(size)  # nothing rendered yet
@@ -302,6 +413,7 @@ def _compose(croquis, frame, result, machine, interpreter, fps, args, size, *, s
 
     if result is not None:
         _draw_hand_affordances(display, result, interpreter, machine)
+        draw_countdown(display, interpreter.capture_countdown(result))
     draw_status_bar(display, machine.state, fps, camera_ok=True)
     draw_toast(display, machine.state)
     return display
@@ -309,17 +421,45 @@ def _compose(croquis, frame, result, machine, interpreter, fps, args, size, *, s
 
 def _draw_hand_affordances(display, result, interpreter, machine) -> None:
     """Hold ring and radial menu, both anchored to the fingertip."""
+    state = machine.state
     points = result.hand_px()
+
+    # The menu is drawn from its own anchor, not the fingertip, so it stays put
+    # through the grace period after the hand drops out rather than blinking.
+    if state.menu_open and state.menu_anchor is not None:
+        hover, progress = interpreter.menu_hover(result)
+        draw_menu(display, state.menu_anchor, (state.style, state.target, state.show_camera),
+                  hover=hover, progress=progress)
+
     if points is None:
         return
     tip = (float(points[INDEX_TIP][0]), float(points[INDEX_TIP][1]))
-
-    if machine.state.menu_open and machine.state.menu_anchor is not None:
-        draw_menu(display, machine.state.menu_anchor, machine.state.style,
-                  highlight=machine.state.menu_highlight)
+    if state.menu_open:
         cv2.circle(display, (int(tip[0]), int(tip[1])), 8, (209, 199, 61), -1, cv2.LINE_AA)
     else:
-        draw_hold_progress(display, tip, interpreter.menu_progress(result))
+        draw_hold_progress(display, tip, interpreter.hold_progress(result))
+
+
+def _quit_key(key: int, machine: StateMachine, tutorial: Tutorial, screens: Screens,
+              croquis) -> bool:
+    """Dispatch one keypress. True means leave the loop.
+
+    esc means the same as the fist: go back one level, and back from home is
+    out. q still quits outright from anywhere, because being stuck in a kiosk
+    with a camera that will not let go is worse than an inconsistent key.
+    """
+    if tutorial.key(key):
+        return False
+    if key == 27:
+        return screens.leave(machine, tutorial)
+    if key == ord("q"):
+        return True
+    if key == ord("h"):
+        machine.state.screen = Screen.DRAWING
+        tutorial.open()
+        return False
+    _handle_key(key, machine, croquis)
+    return False
 
 
 def _handle_key(key: int, machine: StateMachine, croquis) -> None:

@@ -1,5 +1,7 @@
-"""Status bar, capture toast and the camera inset, as in the screen design."""
+"""Status bar, capture countdown, toast and the camera inset, as in the screen design."""
 from __future__ import annotations
+
+import math
 
 import cv2
 import numpy as np
@@ -18,8 +20,11 @@ def draw_status_bar(frame: np.ndarray, state: AppState, fps: float, camera_ok: b
     height, width = frame.shape[:2]
     cv2.rectangle(frame, (0, height - _BAR_HEIGHT), (width, height), _BAR_COLOR, -1)
 
-    target = "FULL BODY" if state.target is Target.FULL_BODY else "HAND"
-    label = f"{target}  -  {renderer_name(state.style).upper()}"
+    if state.show_camera:
+        label = "CAMERA"
+    else:
+        target = "FULL BODY" if state.target is Target.FULL_BODY else "HAND"
+        label = f"{target}  -  {renderer_name(state.style).upper()}"
     cv2.putText(frame, label, (14, height - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                 _TEXT, 1, cv2.LINE_AA)
 
@@ -54,6 +59,39 @@ def draw_toast(frame: np.ndarray, state: AppState) -> None:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, _TEXT, 1, cv2.LINE_AA)
     cv2.circle(overlay, (x + box_w - 28, y + box_h // 2), 11, _OK, 2, cv2.LINE_AA)
     cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, dst=frame)
+
+
+def draw_countdown(frame: np.ndarray, seconds_left: float | None) -> None:
+    """Self-timer digit, centre screen, while the capture countdown runs.
+
+    Big and plain on purpose: the user has just dropped their hand and is getting
+    into a pose, so this has to be readable from across the room and out of the
+    corner of an eye.
+    """
+    if seconds_left is None:
+        return
+    digit = max(1, math.ceil(seconds_left))
+    # Sweeps once per second and resets with the new digit, so it is never a
+    # blank ring at a whole second the way the fractional part would be.
+    sweep = digit - seconds_left
+
+    height, width = frame.shape[:2]
+    scale = height / 110.0
+    thickness = max(2, int(height / 90))
+    text = str(digit)
+    size, baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+    origin = ((width - size[0]) // 2, (height + size[1]) // 2)
+
+    radius = int(max(size) * 0.95)
+    centre = (width // 2, height // 2 - baseline // 2)
+    cv2.circle(frame, centre, radius, _MUTED, 3, cv2.LINE_AA)
+    cv2.ellipse(frame, centre, (radius, radius), -90, 0, 360 * sweep, _OK, 3, cv2.LINE_AA)
+    # Dark digit inside a light halo: the croquis is near-white paper and the
+    # camera view is whatever the room is, and this has to carry on both.
+    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale,
+                _TEXT, thickness + 10, cv2.LINE_AA)
+    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale,
+                _BAR_COLOR, thickness, cv2.LINE_AA)
 
 
 def draw_camera_inset(canvas: np.ndarray, frame: np.ndarray, scale: float = 0.22) -> None:

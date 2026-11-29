@@ -23,6 +23,66 @@ POSE_MODEL = MODEL_DIR / "pose_landmarker_full.task"
 # pre-trained label at the same cost - so hand_landmarker.task is not needed.
 GESTURE_MODEL = MODEL_DIR / "gesture_recognizer.task"
 
+# --- home and gallery -----------------------------------------------------
+# The part of the camera's picture a fingertip can actually reach, as
+# (x0, y0, x1, y1) fractions. It is mapped onto the whole screen, so the corners
+# of the UI are reachable without the hand leaving the frame.
+#
+# Why it is not the whole picture: to point at the bottom of the screen you drop
+# your hand, and by the time the fingertip is down there the rest of the hand
+# has left the view - the detector loses it and the button cannot be pressed at
+# all. The same happens reaching across the body to the far side. Measured by
+# eye on one person at one distance, so it is a calibration, not a constant:
+# if the cursor hits the edge too early, widen it.
+#
+# The cost is that hand jitter is magnified by the same factor (about 1.5x
+# here). That is small against a button a few hundred pixels wide, but a much
+# tighter box would start to feel twitchy.
+POINTER_REACH = (0.15, 0.08, 0.85, 0.72)
+# The logo, split out of the two-colour sheet and cropped: the warm pair, since
+# the paper is cream and the slate/sky one fights it.
+LOGO_MARK = PROJECT_ROOT / "assets" / "logo_mark.png"
+LOGO_TEXT = PROJECT_ROOT / "assets" / "logo_text.png"
+# Hover a home button this long to press it. Slow on purpose - all three
+# choices change what the app is doing, and there is no undo for leaving.
+HOME_DWELL_MS = 3000
+# Shorter in the gallery. Twelve thumbnails at three seconds each is miserable
+# to browse, and opening the wrong photo costs nothing.
+GALLERY_DWELL_MS = 1200
+GALLERY_COLS = 4
+GALLERY_ROWS = 3
+
+# --- tutorial -------------------------------------------------------------
+# Korean text goes through PIL (app/ui/text.py); cv2.putText is ASCII only.
+FONT_REGULAR = PROJECT_ROOT / "fonts" / "HancomMalangMalang-Regular.otf"
+FONT_BOLD = PROJECT_ROOT / "fonts" / "HancomMalangMalang-Bold.otf"
+# Black-on-white silhouettes. Dark pixels are the figure, everything else is
+# masked - see app/tutorial.py for why they are thresholded rather than carrying
+# an alpha channel.
+TUTORIAL_DIR = PROJECT_ROOT / "assets" / "tutorial"
+# How far everything outside the example pose is dimmed. 0 = black, 1 = nothing.
+# Only the first step uses it, and only to say "stand about here" - dark enough
+# to read the shape, light enough to still see the room you are standing in.
+TUTORIAL_SCRIM = 0.40
+# The silhouette fills its own frame edge to edge, so it is sat at this fraction
+# of the frame height instead - otherwise the guide asks the user to stand with
+# their head against the top of the picture.
+TUTORIAL_POSE_HEIGHT = 0.85
+# The hand shape on the gesture steps: height as a fraction of the frame, and
+# where its centre sits as fractions of the CAMERA COLUMN - the right 30% of the
+# window is the text panel, and anything placed under it is simply not there.
+# High and to the right, which is roughly where a raised hand already is in a
+# mirrored view, so the shape and the hand copying it end up in the same place.
+TUTORIAL_HAND_HEIGHT = 0.46
+TUTORIAL_HAND_CENTRE = (0.72, 0.30)
+# Whole body in frame for this long finishes the first step.
+TUTORIAL_BODY_MS = 1000
+# How long the tick stays up before moving on.
+TUTORIAL_DONE_MS = 900
+# Holding a fist for the real QUIT_HOLD_MS to be told what a fist does is a long
+# time to stand still for nothing, so the tutorial shortens it.
+TUTORIAL_QUIT_HOLD_MS = 3000
+
 CAMERA_INDEX = 0
 # Capture resolution barely affects inference time - MediaPipe resizes to the
 # model's own input internally - so there is no speed reason to capture small.
@@ -46,16 +106,53 @@ HAND_MIN_CONFIDENCE = 0.5
 MIN_VISIBILITY = 0.5
 
 # --- gesture event tuning -------------------------------------------------
-# A label must hold for this many consecutive hand reads before it fires, which
-# filters the single-frame misclassifications that happen during motion blur.
+# All of these are milliseconds of real elapsed time. PerceptionResult.timestamp_ms
+# carries it; the counter MediaPipe needs is separate and runs fast.
+#
+# A label must survive this many *hand reads* before it counts. The hand only
+# runs every HAND_EVERY_N_FRAMES frames and the result is reused in between, so
+# the gesture layer skips the repeats (PerceptionResult.hand_is_new) - counting
+# them cleared this threshold on its own and let one misread fire an event.
 GESTURE_STABLE_READS = 2
 # No second event for this long after one fires.
 GESTURE_COOLDOWN_MS = 800
-# "손가락 하나 세워서 1초 이상" from the plan.
+
+# Capture is a self-timer: hold the palm up this long to arm it, and the shot is
+# taken CAPTURE_COUNTDOWN_MS later whether or not the hand is still there. Arming
+# is what stops a palm that flashes past during a pose change from capturing; the
+# countdown is the time to drop the hand and settle into the pose. Holding the
+# palm through the countdown would only ever photograph someone holding a palm up.
+CAPTURE_ARM_MS = 1000
+CAPTURE_COUNTDOWN_MS = 2000
+
+# A closed fist held this long quits. Long on purpose, and still the weakest
+# gesture in the set: a fist is a shape a relaxed hand falls into, and this app
+# exists for people to hold poses for a minute at a time. Most poses where the
+# arm is not extended have a closed hand in them. If it fires during sessions,
+# raise this or move GESTURE_QUIT to "ILoveYou", which nobody strikes by
+# accident. The hold ring shows the whole 10 s, so it is at least visible coming.
+QUIT_HOLD_MS = 10000
+
+# "손가락 하나 세워서 1초 이상" from the plan: how long the raised index finger
+# opens the radial menu.
 MENU_HOLD_MS = 1000
-# Fingertip must travel this far from the menu centre, as a fraction of frame
-# height, before a sector counts as chosen.
-MENU_SELECT_RADIUS = 0.12
+# Once open the menu ignores the hand's label entirely - a tilted hand stops
+# reading as Pointing_Up and used to close it mid-choice. Only the fingertip matters.
+# Dwell this long inside a wedge to pick it.
+MENU_DWELL_MS = 1000
+# The menu closes on its own after this, or when the fingertip leaves
+# MENU_OUTER_RADIUS, or when the hand is gone for HAND_LOST_GRACE_MS. There is no
+# close wedge: one would sit next to the real choices and swallow a slow hand.
+MENU_TIMEOUT_MS = 10000
+# Ring the wedges occupy, as a fraction of frame height. Inside the inner radius
+# the fingertip has not committed to a direction; outside the outer one the user
+# has left the menu. Both the hit test and the drawing read these, so they cannot
+# drift apart the way the old 0.12-of-height test and 150 px drawing had.
+MENU_INNER_RADIUS = 0.10
+MENU_OUTER_RADIUS = 0.26
+# The hand detector runs at a third of the frame rate and drops out for a frame
+# or two; closing the menu on the first missing hand made it flicker shut.
+HAND_LOST_GRACE_MS = 500
 
 # --- rendering ------------------------------------------------------------
 # All three are BGR, not RGB - that is OpenCV's order and what every drawing call

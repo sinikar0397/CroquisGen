@@ -21,8 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from app import loop as app_loop  # noqa: E402
 from app.gestures import GestureInterpreter  # noqa: E402
+from app.gallery import Gallery  # noqa: E402
+from app.home import Home  # noqa: E402
 from app.pipeline import Pipeline, Slot  # noqa: E402
-from app.state import StateMachine  # noqa: E402
+from app.state import StateMachine
+from app.tutorial import Tutorial  # noqa: E402
+from core.types import Screen  # noqa: E402
 from core.types import PerceptionResult, Style, Target  # noqa: E402
 
 from test_pipeline import make_pose  # noqa: E402  (same directory)
@@ -216,12 +220,18 @@ def threaded(monkeypatch):
         monkeypatch.setattr(app_loop.cv2, "waitKey", display.wait_key)
 
         machine = StateMachine()
-        args = argparse.Namespace(show_camera=show_camera, render_workers=render_workers)
+        # These loops are about the drawing screen; home and the gallery have
+        # their own tests and would otherwise be all these ever rendered.
+        machine.state.screen = Screen.DRAWING
+        # The plain camera is application state now, not a command-line flag.
+        machine.state.show_camera = show_camera
+        args = argparse.Namespace(render_workers=render_workers)
         finished = threading.Event()
 
         def target() -> None:
             try:
                 app_loop._run_threaded(camera, perception, machine, GestureInterpreter(),
+                                       Tutorial(), app_loop.Screens(Home(), Gallery()),
                                        app_loop.FrameClock(), args)
             finally:
                 finished.set()
@@ -280,10 +290,19 @@ def test_renderer_sees_the_style_the_state_machine_holds(threaded, monkeypatch):
     assert all(entry == (Style.GESTURE_CROQUIS, Target.FULL_BODY) for entry in seen)
 
 
-def test_show_camera_displays_the_frame(threaded):
+def test_the_camera_view_shows_the_frame_untouched(threaded):
+    """The start-up view, and the fifth wedge of the menu."""
     _, _, display, _ = threaded(show_camera=True, stop_after_drawn=0)
     # The stub camera's frame is flat grey 90; the croquis would be paper-coloured.
     assert any(abs(float(image[0, 0, 0]) - 90.0) < 1.0 for image in display.shown)
+
+
+def test_choosing_a_drawing_view_shows_the_croquis(threaded):
+    """Turning the camera view off has to actually reach the display."""
+    _, _, display, _ = threaded(show_camera=False)
+    assert display.shown, "nothing was displayed"
+    assert not any(abs(float(image[0, 0, 0]) - 90.0) < 1.0 for image in display.shown), \
+        "the raw camera frame was still being shown"
 
 
 def test_several_render_workers_share_the_frames(threaded, monkeypatch):
@@ -352,9 +371,12 @@ def test_single_threaded_loop_still_draws(monkeypatch):
     monkeypatch.setattr(app_loop.cv2, "imshow", display.imshow)
     monkeypatch.setattr(app_loop.cv2, "waitKey", display.wait_key)
 
-    app_loop._run_single_threaded(camera, perception, StateMachine(), GestureInterpreter(),
+    machine = StateMachine()
+    machine.state.screen = Screen.DRAWING
+    app_loop._run_single_threaded(camera, perception, machine, GestureInterpreter(),
+                                  Tutorial(), app_loop.Screens(Home(), Gallery()),
                                   app_loop.FrameClock(),
-                                  argparse.Namespace(show_camera=False, render_workers=1))
+                                  argparse.Namespace(render_workers=1))
 
     assert camera.reads == 5
     assert perception.calls == 5

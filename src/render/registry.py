@@ -5,8 +5,8 @@ render/__init__.py: renderers import render.base, so a registry in the package
 __init__ would run on their way in and fail as a circular import.
 
 Renderers are built once and reused. Adding a style means three edits: Style in
-core/types.py, the dict below, and style_for_direction() in app/gestures.py to
-cover the extra sector.
+core/types.py, the dict below, and MENU_SECTORS in app/gestures.py to give it a
+wedge in the radial menu.
 """
 from __future__ import annotations
 
