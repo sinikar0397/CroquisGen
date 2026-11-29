@@ -110,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="disable snap detection; use the 'm' key to switch target")
     parser.add_argument("--show-camera", action="store_true",
                         help="draw the live camera feed instead of the croquis")
+    parser.add_argument("--contour", action="store_true",
+                        help="draw the body contour under the gesture croquis (+1.2 ms); "
+                             "off by default, when a contour means S4 fell back on that frame")
     parser.add_argument("--no-threads", action="store_true",
                         help="run capture, perception and rendering in one thread")
     parser.add_argument("--render-workers", type=int, default=config.RENDER_WORKERS,
@@ -119,15 +122,17 @@ def main(argv: list[str] | None = None) -> int:
     engine = parser.add_mutually_exclusive_group()
     engine.add_argument("--s4", dest="engine", action="store_const", const="s4",
                         help="gesture croquis via the real S4 stage (the default; "
-                             "~56 ms/frame, so the croquis updates ~13 times a second)")
+                             "~22 ms/frame at 720p)")
     engine.add_argument("--placeholder", dest="engine", action="store_const",
                         const="placeholder",
-                        help="gesture croquis via the cheap geometric stand-in (~7 ms)")
+                        help="gesture croquis via the cheap geometric stand-in (~4 ms)")
     args = parser.parse_args(argv)
 
     if args.engine is not None:
         # The renderer reads this per frame, so setting it here is enough.
         config.GESTURE_CROQUIS_ENGINE = args.engine
+    if args.contour:
+        config.S4_CONTOUR = True
 
     pose_model = config.MODEL_DIR / (
         "pose_landmarker_lite.task" if args.lite else "pose_landmarker_full.task"

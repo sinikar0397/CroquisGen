@@ -23,6 +23,9 @@ from app.gestures import (  # noqa: E402
     style_for_direction,
 )
 from app.hand_roi import crop_with_padding, hand_roi_from_pose  # noqa: E402
+from core import config  # noqa: E402
+from render import base  # noqa: E402
+from render.base import blank_paper  # noqa: E402
 from render.registry import get_renderer  # noqa: E402
 from app.state import StateMachine  # noqa: E402
 from core.landmarks import INDEX_TIP, L_ELBOW, L_WRIST  # noqa: E402
@@ -78,6 +81,44 @@ def make_result(**kwargs) -> PerceptionResult:
     base = dict(width=SIZE[0], height=SIZE[1], timestamp_ms=0)
     base.update(kwargs)
     return PerceptionResult(**base)
+
+
+# --- paper ----------------------------------------------------------------
+
+def test_flat_paper_is_exactly_the_configured_colour(monkeypatch):
+    monkeypatch.setattr(config, "PAPER_GRAIN", 0)
+    paper = blank_paper(SIZE)
+    assert paper.shape == (SIZE[1], SIZE[0], 3)
+    assert (paper == np.array(config.PAPER_COLOR, dtype=np.uint8)).all()
+
+
+def test_grain_still_looks_like_the_configured_paper(monkeypatch):
+    monkeypatch.setattr(config, "PAPER_GRAIN", 6)
+    paper = blank_paper(SIZE)
+    assert paper.shape == (SIZE[1], SIZE[0], 3)
+    # Right colour on average, and the grain shades the paper rather than tinting
+    # it, so each channel carries the same deviation.
+    assert np.abs(paper.mean(axis=(0, 1)) - np.array(config.PAPER_COLOR)).max() < 2.0
+    per_channel = paper.reshape(-1, 3).std(axis=0)
+    assert np.abs(per_channel - config.PAPER_GRAIN).max() < 2.0, per_channel
+
+
+def test_a_sheet_is_held_then_re_laid(monkeypatch):
+    """Re-laying every frame boils; holding it is what reads as paper."""
+    monkeypatch.setattr(config, "PAPER_GRAIN", 6)
+    monkeypatch.setattr(config, "PAPER_GRAIN_HOLD", 3)
+    monkeypatch.setattr(base, "_held", 0)
+    sheets = [blank_paper(SIZE) for _ in range(7)]
+    assert np.array_equal(sheets[0], sheets[1]) and np.array_equal(sheets[1], sheets[2])
+    assert not np.array_equal(sheets[2], sheets[3]), "the sheet was never re-laid"
+
+
+def test_grain_follows_the_configured_colour(monkeypatch):
+    """Editing PAPER_COLOR must not be defeated by a cached sheet of the old one."""
+    monkeypatch.setattr(config, "PAPER_GRAIN", 6)
+    monkeypatch.setattr(config, "PAPER_COLOR", (10, 120, 230))
+    assert np.abs(blank_paper(SIZE).mean(axis=(0, 1))
+                  - np.array(config.PAPER_COLOR)).max() < 2.0
 
 
 # --- renderers ------------------------------------------------------------

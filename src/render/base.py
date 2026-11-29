@@ -9,6 +9,7 @@ from JS.
 """
 from __future__ import annotations
 
+import random
 from typing import Protocol
 
 import cv2
@@ -46,11 +47,79 @@ class CroquisRenderer(Protocol):
         ...
 
 
-def blank_paper(size: tuple[int, int]) -> np.ndarray:
+# How far the window into the grain sheet can slide, and how far it is allowed to
+# move between two frames. Generating 2.7 MB of noise per frame at 720p would cost
+# more than drawing the croquis, so the sheet is built once and oversized by
+# _GRAIN_SHIFT; each call takes a slightly different window of it, which is a
+# slice and a copy.
+#
+# How often the window moves is the setting that matters, and it is config's
+# PAPER_GRAIN_HOLD. Fibre is high-frequency by construction, so sliding it even
+# one pixel re-rolls it to the eye (measured: a 1 px step changes a pixel by the
+# same 6 levels an independent sheet would). There is therefore no "slight wobble"
+# available - a sheet that moves every frame boils like sensor noise. Holding it
+# for a stretch of frames and then stepping is what reads as paper.
+_GRAIN_SHIFT = 48
+_GRAIN_DRIFT = 2
+_sheets: dict[tuple, np.ndarray] = {}
+_window = [_GRAIN_SHIFT // 2, _GRAIN_SHIFT // 2]
+_held = 0
+
+
+def _grain_sheet(size: tuple[int, int], color: tuple[int, int, int], strength: float) -> np.ndarray:
+    """An oversized sheet of paper-coloured grain. Cached; the key covers the
+    colour and strength so editing either in config still takes effect."""
+    key = (size, tuple(color), strength)
+    sheet = _sheets.get(key)
+    if sheet is not None:
+        return sheet
+
     width, height = size
-    canvas = np.empty((height, width, 3), dtype=np.uint8)
-    canvas[:] = config.PAPER_COLOR
-    return canvas
+    h, w = height + _GRAIN_SHIFT, width + _GRAIN_SHIFT
+    # Fixed seed: the variation between frames comes from moving the window, not
+    # from rebuilding the sheet, so there is nothing to gain from a random one.
+    rng = np.random.default_rng(0)
+    # Fibre carries almost all of it. A little low-frequency mottling stops it
+    # reading as digital noise, but it has to stay faint - at full canvas size an
+    # equal share of blotches looks like concrete, not paper. The two variances
+    # sum to about strength**2, so PAPER_GRAIN really is the resulting deviation.
+    fibre = rng.normal(0.0, strength * 0.94, (h, w, 1))
+    blotch = rng.normal(0.0, strength * 0.34, (max(h // 40, 2), max(w // 40, 2)))
+    blotch = cv2.resize(blotch, (w, h), interpolation=cv2.INTER_CUBIC)[:, :, None]
+    # One value per pixel rather than per channel, so the grain shades the paper
+    # instead of tinting it.
+    sheet = np.clip(np.asarray(color, dtype=float) + fibre + blotch, 0, 255).astype(np.uint8)
+
+    if len(_sheets) > 3:  # a run uses one or two canvas sizes; do not grow forever
+        _sheets.clear()
+    _sheets[key] = sheet
+    return sheet
+
+
+def blank_paper(size: tuple[int, int]) -> np.ndarray:
+    """A fresh sheet of paper to draw on.
+
+    With config.PAPER_GRAIN the sheet carries a paper texture, re-laid every
+    PAPER_GRAIN_HOLD calls. Every renderer gets its canvas from here, so both
+    styles and the "nothing rendered yet" screen are on the same paper.
+    """
+    global _held
+    width, height = size
+    if not config.PAPER_GRAIN:
+        canvas = np.empty((height, width, 3), dtype=np.uint8)
+        canvas[:] = config.PAPER_COLOR
+        return canvas
+
+    sheet = _grain_sheet(size, config.PAPER_COLOR, config.PAPER_GRAIN)
+    if _held <= 0:
+        _held = max(int(config.PAPER_GRAIN_HOLD), 1)
+        limit = _GRAIN_SHIFT - 1
+        for axis in (0, 1):
+            step = random.randint(-_GRAIN_DRIFT, _GRAIN_DRIFT)
+            _window[axis] = min(max(_window[axis] + step, 0), limit)
+    _held -= 1
+    y, x = _window
+    return sheet[y:y + height, x:x + width].copy()
 
 
 def scaled_points(

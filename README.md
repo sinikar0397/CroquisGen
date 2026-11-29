@@ -28,6 +28,7 @@ python main.py
 | `--no-snap` | 핑거스냅 인식 비활성화 |
 | `--camera N` | 카메라 장치 번호 |
 | `--placeholder` | 동세 크로키를 가벼운 기하 근사로 (기본은 S4) |
+| `--contour` | 동세 크로키 밑에 몸 윤곽선을 깖 (기본은 안 깖, +1.2 ms) |
 | `--no-threads` | 캡처·인식·렌더를 한 스레드에서 (기준선) |
 | `--render-workers N` | 렌더 스레드 수 (기본 1) |
 

@@ -30,23 +30,59 @@ which still holds the only S5.
 
 ## In the live app (`realtime.py`, `renderer.py`)
 
-S1–S3 are far too slow for a webcam frame, but S4 on its own is not: `BodyView`
-falls back to the 2D keypoints when `frame.joints3d` is None, and the live loop
-only ever wants the photo view. `realtime.pose_frame` maps MediaPipe's 33
-landmarks onto the canonical 28 joints and builds a 2D-mode `PoseFrame`;
-`renderer.py` calls `build_croquis` and rasterises the strokes.
+S1 and S2 are far too slow for a webcam frame, but MediaPipe already supplies
+what they were there to produce: 2D keypoints and metric 3D landmarks. So the
+live path is S3 + S4 on MediaPipe's output. `realtime.pose_frame` maps the 33
+landmarks onto the canonical 28 joints, places the metric ones at their true
+depth, runs `static_load`, and hands the `PoseFrame` to `renderer.py`, which
+calls `build_croquis` and rasterises the strokes.
 
-This is the default engine in the app. It costs about 56 ms a frame, so the
-croquis updates roughly 13 times a second while the camera and the gesture UI
-keep their own rate. `python main.py --placeholder` switches to the geometric
-stand-in.
+This is the default engine in the app, at about 21 ms a frame at 1280x720
+(13.2 ms if 3D mode is off, 4 ms for the geometric stand-in on
+`python main.py --placeholder`). The 56 ms figure from before the vectorised
+Bézier fit is obsolete.
 
-What 2D mode gives up: novel views, and the depth-ordered terms in the line
-weight model (near, front/behind). Running without S3 also zeroes the effort and
-support terms. MediaPipe's metric `pose_world` looks like it could feed the 3D
-path and skip S2, but those coordinates are hip-centred while `BodyView.proj`
-divides by z as a distance from the camera — placing the body at its true depth
-is a fit, and that belongs in S2.
+**Placing MediaPipe's metres (`_place_in_camera`).** `pose_world` is metric but
+hip-centred, while `BodyView.proj` divides by z as a distance from the camera.
+The only unknown is therefore the translation: `u = fx·(X+tx)/(Z+tz) + cx` and
+the same in v, three parameters against 2J weighted reprojection residuals,
+Gauss-Newton from a scale-ratio start. It converges in a handful of steps and
+costs well under a millisecond — it is not S2, which also fits bone lengths to a
+height prior and searches depth flips and label swaps. A pose MediaPipe reads
+inside-out stays inside-out. The guard is the reprojection itself: when the
+fitted translation does not put the skeleton back on the 2D landmarks within 8%
+of the figure's image height, the frame drops to 2D mode rather than drawing a
+confident wrong depth order.
+
+**What 3D mode buys** over the 2D keypoints: `static_load` runs, so the effort
+and support terms and the muscle-side bow on the rhythm lines stop reading as
+zero, and the depth-ordered line weights come alive — `near`, plus the
+front/behind accent where two strokes cross. Measured on a crossing arm, the
+accent follows the limb's depth in both directions.
+
+**Still given up.** Novel views: the app only ever wants the photo view, and a
+yaw would expose that these are MediaPipe's depths rather than a fit. The bone
+lengths are MediaPipe's own, so nothing enforces a height prior or left/right
+symmetry.
+
+**The body contour goes under the strokes** when `--contour` asks for it (off by
+default, 1.2 ms). `render_preview` takes the paper as `bg`, so the silhouette
+from the segmentation mask is drawn into that paper before the strokes rather
+than over the finished croquis — on top it would cut across every stroke it
+touches. The placeholder path draws its own unconditionally either way, so with
+the flag off a contour on screen means S4 failed on that frame and degraded.
+
+**Colours come from `core/config.py`,** including the line of action. `LOA_COLOR`
+here is only the module default; the app passes `loa_color=config.LOA_COLOR`, so
+the croquis has no colour that is not in the config file. Setting it to
+`INK_COLOR` gives a single-colour drawing.
+
+**Video, not photos.** `renderer.py` hands the previous frame's LOA chain back as
+`prefer_loa`, so `S4Params.loa_hysteresis` keeps near-equal candidates from
+swapping the heaviest line frame to frame, and it smooths `pose_world`
+exponentially because the raw depth jitters enough to blink the front/behind
+accents. Both are frame-to-frame state, so the renderer declares itself
+`stateless = False` and the render stage keeps it on one thread.
 
 ## Setup (once)
 ```bash
@@ -354,7 +390,7 @@ On the smooth clip the new warm start adds no jitter: 1.79 cm frame-to-frame mot
 - Occlusion constraints are computed on keyframes only and not carried into the track.
 - All tests use synthetic keypoints; real-camera timings need a run on the Mac (the CLI prints them).
 - One person per stream.
-- The app's `renderer.py` still feeds MediaPipe landmarks to S4 in 2D mode and is declared `stateless`. Switching it to `LivePipeline` needs the camera frames and one long-lived pipeline instance in the app loop.
+- The app does not use `LivePipeline`. It now takes the two things from here that need no RTMPose — the LOA hysteresis and a 3D-mode frame — by placing MediaPipe's own metric landmarks (see "In the live app" above). Moving the app onto `LivePipeline` proper would add the S2 fit, the flip search and occlusion order, and still needs the camera frames and one long-lived pipeline instance in the app loop.
 
 ## Known limits / next steps
 * **Speed:** S1 should be real-time-capable. S2 currently takes about 250–600 ms per fit (finite-difference Jacobian); `auto` z-sign × two starts means 4 fits. For webcam use: warm-start from the previous frame, fix the sign, write an analytic Jacobian, and re-detect the bbox every N frames only.
