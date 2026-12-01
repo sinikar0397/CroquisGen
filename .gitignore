@@ -24,8 +24,13 @@ checkpoints/
 # Local measurement tools, not part of the project
 tools/
 
+tests/
+
 # gesture_croquis run outputs (.npz / 3d.html / views.png)
 out/
+
+# tests for time measurement
+tests/
 
 CLAUDE.md
 STATUS.md
