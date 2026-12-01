@@ -3,9 +3,11 @@
 웹캠에 잡힌 사람을 분석해 크로키 연습용 레퍼런스 이미지를 실시간으로 생성/캡처한다.
 키보드와 마우스 없이 손동작만으로 작동한다.
 
-<Generation Styles>
-- **동세 크로키 (Gesture Croquis)** — 인체의 흐름을 간결한 선으로 추상화
-- **인체 도형화 (Constructive Anatomy)** — smoothed된 직육면체로 부위별 비율과 입체 구조를 단순화
+**\< Generation Style \>**
+
+**동세 크로키 (Gesture Croquis)**: 인체의 흐름을 간결한 선으로 추상화
+
+**인체 도형화 (Constructive Anatomy)**: smoothed된 직육면체로 부위별 비율과 입체 구조를 단순화
 
 ## 설치
 
