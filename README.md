@@ -81,40 +81,43 @@ cd src && python -m gesture_croquis.run --demo   # 동세 크로키 사진 파�
 
 ## 구조
 
+## 구조
+
 ```
 main.py                  
 src/
-  core/                  단계 간 계약 — 나머지 전부가 이것만 공유한다
+  core/                  공유하는 타입 및 설정
     types.py             PerceptionResult, AppState, Screen, Style, Target
-    landmarks.py         랜드마크 인덱스와 골격 엣지
-    config.py            튜너블 (프레임 예산에 영향을 주는 값은 비용 주석과 함께)
+    landmarks.py         랜드마크 인덱스와 skeleton edge
+    config.py            조절값 모음 (속도에 영향 주는 건 주석에 ms 적어둠)
   app/                   실시간 루프
     loop.py              스레드 루프 · 단일 스레드 루프 · 화면 전환 · 키 입력
     home.py              홈 화면
     gallery.py           저장한 그림 보기
     tutorial.py          따라하는 사용법 안내
-    pipeline.py          단계 사이의 최신값 슬롯과 워커 스레드
+    pipeline.py          캡처-인식-렌더 사이 값 전달, worker thread
     camera.py            웹캠 입력
-    gestures.py          손동작 → 이벤트 변환
-    state.py             모드·스타일 상태와 캡처 저장
+    gestures.py          손동작을 이벤트로 변환
+    state.py             모드/스타일 상태와 캡처 저장
+    hand_roi.py          전신 골격에서 손 ROI 추출
     ui/                  원형 툴바, 상태 표시줄, 손 포인터, 한글 텍스트(PIL)
-  perception/            랜드마크 공급. 검출기를 갈아끼우는 지점
+  perception/            pose / hand 검출 (현재는 MediaPipe 기반)
     mediapipe_pose.py    MediaPipe Tasks pose / gesture
-  render/                드로잉 계약과 공용 도구
-    base.py              렌더러 프로토콜, 종이, 좌표 스케일, 획
+  render/                renderer 공통 인터페이스 및 그리기 도구
+    base.py              렌더러 인터페이스, 종이 배경, 좌표 맞추기, 선 그리기
     outline.py           세그멘테이션 마스크 윤곽
     registry.py          Style → 렌더러
   gesture_croquis/       동세 크로키
     renderer.py          실시간 렌더러 (S4 엔진 / 기하 근사 두 가지)
     realtime.py          PerceptionResult → PoseFrame (3D 배치 + S3)
     s1_keypoints.py …    사진 한 장에서 3D 골격까지 (S1~S3)
-    s4_gesture.py        골격 → 스트로크 추상화 (S4)
-  constructive_anatomy/  인체 도형화 렌더러
+    s4_gesture.py        골격에서 크로키 선 뽑기 (S4)
+  constructive_anatomy/  인체 도형화
 assets/                  로고 (알파 PNG)
-assets/tutorial/         예시 포즈 실루엣 (흑백 PNG, 코드가 임계값을 걸어 마스크로 씀)
-fonts/                   한글 폰트 — cv2.putText는 ASCII만 그린다
+assets/tutorial/         튜토리얼용 예시 Pose 그림
+fonts/                   한글 폰트
 scripts/                 모델 다운로드, 정지 이미지 렌더링
-tests/                   카메라·모델 없이 도는 테스트
-tools/                   프레임 예산 측정 (저장소에서 추적하지 않음)
+tests/                   테스트 (no camera / model required)
+tools/                   속도 측정 스크립트
 ```
 
