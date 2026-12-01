@@ -97,7 +97,6 @@ src/
     camera.py            웹캠 입력
     gestures.py          손동작 → 이벤트 변환
     state.py             모드·스타일 상태와 캡처 저장
-    hand_roi.py          전신 골격에서 손 ROI 추출
     ui/                  원형 툴바, 상태 표시줄, 손 포인터, 한글 텍스트(PIL)
   perception/            랜드마크 공급. 검출기를 갈아끼우는 지점
     mediapipe_pose.py    MediaPipe Tasks pose / gesture

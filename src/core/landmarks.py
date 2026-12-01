@@ -39,10 +39,8 @@ POSE_EDGES: tuple[tuple[int, int], ...] = (
 
 # --- hand, 21 points -------------------------------------------------------
 WRIST = 0
-THUMB_TIP = 4
 INDEX_MCP, INDEX_TIP = 5, 8
 MIDDLE_MCP, MIDDLE_TIP = 9, 12
-RING_MCP = 13
 PINKY_MCP, PINKY_TIP = 17, 20
 
 HAND_EDGES: tuple[tuple[int, int], ...] = (

@@ -29,7 +29,6 @@ from app.gestures import (  # noqa: E402
     sector_at,
 )
 from app.ui.radial_menu import draw_menu  # noqa: E402
-from app.hand_roi import crop_with_padding, hand_roi_from_pose  # noqa: E402
 from core import config  # noqa: E402
 from render import base  # noqa: E402
 from render.base import blank_paper  # noqa: E402
@@ -167,32 +166,6 @@ def test_low_visibility_limbs_are_skipped(style):
         make_result(pose=make_pose(), pose_visibility=visibility), Target.FULL_BODY, SIZE
     )
     assert not np.array_equal(confident, partial)
-
-
-# --- hand ROI -------------------------------------------------------------
-
-def test_hand_roi_sits_beyond_the_wrist():
-    result = make_result(pose=make_pose(), pose_visibility=np.ones(33, dtype=np.float32))
-    box = hand_roi_from_pose(result, prefer="Left")
-    assert box is not None
-    x, y, w, h = box
-    assert w == h and w > 0
-    points = result.pose_px()
-    centre = (x + w / 2, y + h / 2)
-    # The ROI centre must be further from the elbow than the wrist is.
-    assert np.linalg.norm(np.array(centre) - points[L_ELBOW]) > np.linalg.norm(
-        points[L_WRIST] - points[L_ELBOW]
-    )
-
-
-def test_hand_roi_returns_none_without_pose():
-    assert hand_roi_from_pose(make_result()) is None
-
-
-def test_crop_keeps_requested_shape_off_frame():
-    frame = np.zeros((240, 320, 3), dtype=np.uint8)
-    crop = crop_with_padding(frame, (-40, -30, 100, 100))
-    assert crop.shape[:2] == (100, 100)
 
 
 # --- gestures -------------------------------------------------------------
