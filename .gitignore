@@ -29,3 +29,14 @@ out/
 
 CLAUDE.md
 STATUS.md
+
+# gesture_croquis photo-pipeline inputs and outputs. The outputs are generated
+# (.npz / _3d.html / _croquis.* / .prof) and the inputs are third-party photos.
+src/test_in/
+src/test_out/
+
+# Anaconda IDE state
+anaconda_projects/
+
+# The app loads the .otf; the .ttf is the same font again at 14 MB
+fonts/*.ttf
